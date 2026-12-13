@@ -9,6 +9,10 @@
 #include <lgfx/v1/platforms/esp32s3/Bus_RGB.hpp>
 #include <SPI.h>
 #include <WiFi.h>
+#include <WebServer.h>
+#include <time.h>
+#include <esp_sntp.h>
+#include <string.h>
 
 #define TFT_BL 2
 
@@ -196,8 +200,19 @@ static float lastBatteryVoltages[2] = {-1.0f, -1.0f};
 static int lastBatteryCharges[2] = {-1, -1};
 static lv_obj_t *wifiIcon;
 static lv_obj_t *wifiStateLabel;
+static lv_obj_t *timeLabel;
+static lv_obj_t *dateLabel;
+static char currentTimeText[6] = "--:--";
+static char currentDateText[16] = "-- ---";
+static bool clockSynced = false;
+static bool ntpSyncStarted = false;
+static bool ntpSyncComplete = false;
+static volatile bool ntpSyncReceived = false;
 static bool lastWifiConnected = false;
+static bool wifiConnectionRequested = false;
+static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
 static uint32_t lastWifiCheck = 0;
+static WebServer sensorServer(80);
 static int lastTankValues[3] = {-1, -1, -1};
 
 static lv_obj_t *makeText(lv_obj_t *parent, const char *text,
@@ -517,12 +532,115 @@ static void createCommandCard(lv_obj_t *screen, int index, int x,
                         LV_EVENT_CLICKED, NULL);
 }
 
+static void onNtpTimeSync(struct timeval *tv)
+{
+  ntpSyncReceived = true;
+}
+
 static void updateWifiIndicator(bool connected)
 {
   lastWifiConnected = connected;
   lv_obj_set_style_text_color(wifiIcon, connected ? COLOR_GREEN : COLOR_GREY, 0);
   lv_label_set_text(wifiStateLabel, connected ? "Connesso" : "Disconnesso");
   lv_obj_set_style_text_color(wifiStateLabel, connected ? COLOR_GREEN : COLOR_GREY, 0);
+}
+
+static void updateClockDisplay()
+{
+  char nextTimeText[sizeof(currentTimeText)];
+  char nextDateText[sizeof(currentDateText)];
+  const time_t now = time(nullptr);
+
+  if (now < 1704067200) {
+    clockSynced = false;
+    snprintf(nextTimeText, sizeof(nextTimeText), "--:--");
+    snprintf(nextDateText, sizeof(nextDateText), "-- ---");
+  } else {
+    struct tm localTime;
+    localtime_r(&now, &localTime);
+    clockSynced = true;
+
+    snprintf(nextTimeText, sizeof(nextTimeText), "%02d:%02d",
+             localTime.tm_hour, localTime.tm_min);
+    static const char *weekdays[] = {"dom", "lun", "mar", "mer", "gio", "ven", "sab"};
+    static const char *months[] = {"gen", "feb", "mar", "apr", "mag", "giu",
+                                   "lug", "ago", "set", "ott", "nov", "dic"};
+    snprintf(nextDateText, sizeof(nextDateText), "%s %02d %s",
+             weekdays[localTime.tm_wday], localTime.tm_mday, months[localTime.tm_mon]);
+  }
+
+  if (strcmp(currentTimeText, nextTimeText) != 0) {
+    strcpy(currentTimeText, nextTimeText);
+    if (timeLabel) lv_label_set_text(timeLabel, currentTimeText);
+  }
+  if (strcmp(currentDateText, nextDateText) != 0) {
+    strcpy(currentDateText, nextDateText);
+    if (dateLabel) lv_label_set_text(dateLabel, currentDateText);
+  }
+}
+
+static void wifiIconEvent(lv_event_t *event)
+{
+  if (lv_event_get_code(event) != LV_EVENT_CLICKED) return;
+
+  if (wifiConnectionRequested) {
+    wifiConnectionRequested = false;
+    WiFi.disconnect(false, false);
+    Serial.println("Wi-Fi disconnect requested");
+  } else {
+    wifiConnectionRequested = true;
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin("RetePag", "paganoant");
+    Serial.println("Wi-Fi connection requested");
+  }
+}
+
+static void handleSensorApi()
+{
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  const String ip = connected ? WiFi.localIP().toString() : String("0.0.0.0");
+  String json;
+  json.reserve(512);
+  json += "{\"dati_simulati\":true,\"wifi\":{\"connesso\":";
+  json += connected ? "true" : "false";
+  json += ",\"ip\":\"" + ip + "\",\"rssi_dbm\":";
+  json += connected ? String(WiFi.RSSI()) : String("null");
+  json += "},\"orario\":{";
+  json += "\"sincronizzato\":" + String(clockSynced ? "true" : "false");
+  json += ",\"ora\":\"" + String(currentTimeText) + "\",\"data\":\"";
+  json += String(currentDateText) + "\"},\"serbatoi\":{";
+  json += "\"acqua_potabile_1_percento\":" + String(constrain(livelloSerbatoio1, 0, 100));
+  json += ",\"acqua_potabile_2_percento\":" + String(constrain(livelloSerbatoio2, 0, 100));
+  json += ",\"acque_grigie_percento\":" + String(constrain(livelloAcqueGrigie, 0, 100));
+  json += "},\"batterie\":{";
+  json += "\"servizi\":{\"tensione_v\":" + String(tensioneBatteriaServizi, 1);
+  json += ",\"segmenti_carica\":" + String(constrain(caricaBatteriaServizi, 0, 5)) + "},";
+  json += "\"motore\":{\"tensione_v\":" + String(tensioneBatteriaMotore, 1);
+  json += ",\"segmenti_carica\":" + String(constrain(caricaBatteriaMotore, 0, 5)) + "}},";
+  json += "\"comandi\":{";
+  json += "\"luci_interne\":" + String(luciInterneAccese ? "true" : "false");
+  json += ",\"pompa_acqua\":" + String(pompaAcquaAccesa ? "true" : "false");
+  json += ",\"luce_esterna\":" + String(luceEsternaAccesa ? "true" : "false") + "}}";
+
+  sensorServer.sendHeader("Cache-Control", "no-store");
+  sensorServer.send(200, "application/json; charset=utf-8", json);
+}
+
+static void handleSensorDataPage()
+{
+  static const char page[] PROGMEM = R"rawliteral(
+<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mizar GTL - Dati</title><style>body{margin:0;padding:24px;background:#061426;color:#eef7ff;font:16px system-ui,sans-serif}main{max-width:760px;margin:auto}h1{color:#52d7ff}pre{padding:18px;border:1px solid #2783b2;border-radius:14px;background:#0d2742;white-space:pre-wrap;overflow-wrap:anywhere}small{color:#a8c4dc}</style></head><body><main><h1>MIZAR GTL · Dati sensori</h1><p id="status">Lettura dati…</p><pre id="json"></pre><small>Aggiornamento automatico ogni 2 secondi · <a style="color:#52d7ff" href="/api/dati">API JSON</a></small></main><script>async function readData(){try{const r=await fetch('/api/dati',{cache:'no-store'});const d=await r.json();document.getElementById('json').textContent=JSON.stringify(d,null,2);document.getElementById('status').textContent=d.wifi.connesso?'ESP32 connesso · '+d.wifi.ip:'Wi-Fi disconnesso';}catch(e){document.getElementById('status').textContent='Impossibile leggere i dati';}}readData();setInterval(readData,2000);</script></body></html>
+)rawliteral";
+  sensorServer.send(200, "text/html; charset=utf-8", page);
+}
+
+static void startSensorServer()
+{
+  sensorServer.on("/", HTTP_GET, handleSensorDataPage);
+  sensorServer.on("/api/dati", HTTP_GET, handleSensorApi);
+  sensorServer.begin();
+  Serial.println("Sensor web server listening on port 80");
 }
 
 static void createDashboard()
@@ -545,15 +663,17 @@ static void createDashboard()
 
   wifiIcon = makeText(header, LV_SYMBOL_WIFI, 481, 18, 51, 53,
                       &lv_font_montserrat_40, COLOR_GREY);
+  lv_obj_add_flag(wifiIcon, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(wifiIcon, wifiIconEvent, LV_EVENT_CLICKED, NULL);
   makeText(header, "Wi-Fi", 535, 10, 101, 32,
            &lv_font_montserrat_24, COLOR_WHITE);
   wifiStateLabel = makeText(header, "Disconnesso", 535, 43, 105, 26,
                             &lv_font_montserrat_14, COLOR_GREY);
   makeShape(header, 644, 8, 2, 72, COLOR_BLUE, COLOR_BLUE, 0, 0);
-  makeText(header, "10:24", 655, 5, 92, 38,
-           &lv_font_montserrat_32, COLOR_WHITE);
-  makeText(header, "Sab 25 Gen", 654, 47, 94, 25,
-           &lv_font_montserrat_14, COLOR_MUTED);
+  timeLabel = makeText(header, "--:--", 655, 5, 92, 38,
+                       &lv_font_montserrat_32, COLOR_WHITE);
+  dateLabel = makeText(header, "-- ---", 654, 47, 94, 25,
+                       &lv_font_montserrat_14, COLOR_MUTED);
   lv_obj_t *settings = lv_button_create(header);
   lv_obj_set_pos(settings, 754, 8);
   lv_obj_set_size(settings, 42, 72);
@@ -596,6 +716,7 @@ static void createDashboard()
   createCommandCard(screen, 2, 540, "Luce\nesterna", luceEsternaAccesa);
 
   updateWifiIndicator(WiFi.status() == WL_CONNECTED);
+  updateClockDisplay();
   lv_screen_load(screen);
 }
 
@@ -640,8 +761,33 @@ static void updateDashboard()
   uint32_t now = millis();
   if (now - lastWifiCheck >= 1000) {
     lastWifiCheck = now;
-    bool connected = WiFi.status() == WL_CONNECTED;
+    wl_status_t status = WiFi.status();
+    bool connected = status == WL_CONNECTED;
     if (connected != lastWifiConnected) updateWifiIndicator(connected);
+    if (connected && !ntpSyncStarted && !ntpSyncComplete) {
+      sntp_set_time_sync_notification_cb(onNtpTimeSync);
+      configTzTime("CET-1CEST,M3.5.0/2,M10.5.0/3", "pool.ntp.org", "time.google.com");
+      ntpSyncStarted = true;
+      Serial.println("One-time NTP synchronization started (Europe/Rome)");
+    }
+    updateClockDisplay();
+    if (status != lastWifiStatus) {
+      lastWifiStatus = status;
+      if (connected) {
+        Serial.printf("Wi-Fi connected, IP: %s\n", WiFi.localIP().toString().c_str());
+      } else {
+        Serial.printf("Wi-Fi status: %d\n", static_cast<int>(status));
+      }
+    }
+  }
+
+  if (ntpSyncReceived && !ntpSyncComplete) {
+    ntpSyncReceived = false;
+    esp_sntp_stop();
+    ntpSyncStarted = false;
+    ntpSyncComplete = true;
+    updateClockDisplay();
+    Serial.println("NTP synchronized once; periodic synchronization stopped");
   }
 }
 
@@ -668,6 +814,14 @@ void setup()
   Serial.begin(115200);
   delay(500);
   Serial.println("LVGL_Arduino7.0 starting...");
+
+  // Start the Wi-Fi station connection; the dashboard indicator follows status.
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin("RetePag", "paganoant");
+  wifiConnectionRequested = true;
+  Serial.println("Wi-Fi connection started");
+  startSensorServer();
   Serial.printf("PSRAM: %s, size: %u, free: %u\n",
                 psramFound() ? "OK" : "NOT FOUND",
                 ESP.getPsramSize(), ESP.getFreePsram());
@@ -747,6 +901,7 @@ void setup()
  */
 void loop()
 {
+  sensorServer.handleClient();
   updateDashboard();
   lv_timer_handler();
   delay(10);
